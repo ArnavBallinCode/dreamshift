@@ -1851,7 +1851,9 @@ export async function send(taskId: string, text: string, mode: Mode, by: UserBy 
     // Shown now, read by the agent after the transcript (and the voice messages before it).
     const from = by === 'person' && isMultiplayer() ? (opts.person ?? currentPerson()) : null;
     const typed = text;
-    const ev = addEvent(taskId, { kind: 'user', text, by, mode, ...(from ? { person: from } : {}), ...(opts.voice ? { voice: voiceMeta(opts.voice) } : {}), ...(opts.explain !== undefined ? { explain: true } : {}), ...(opts.cardQ ? { cardQ: opts.cardQ } : {}), ...(opts.resume ? { resume: true } : {}), ...(opts.origin ? { origin: opts.origin } : {}) });
+    // The gate lives in memory. Keep a marker on the original row until it can enter delivery.
+    const waiting = !opts.voice && by === 'person' && opts.explain === undefined;
+    const ev = addEvent(taskId, { kind: 'user', text, by, mode, ...(from ? { person: from } : {}), ...(opts.voice ? { voice: voiceMeta(opts.voice) } : waiting ? { voiceWait: { askId } } : {}), ...(opts.explain !== undefined ? { explain: true } : {}), ...(opts.cardQ ? { cardQ: opts.cardQ } : {}), ...(opts.resume ? { resume: true } : {}), ...(opts.origin ? { origin: opts.origin } : {}) });
     const was = { status: task.status, pending: task.pending };
     const showedWorking = !!(opts.voice && mode === 'continue' && !running.has(taskId) && task.status !== 'archived');
     if (showedWorking) updateTask(taskId, { status: 'working', pending: null });
@@ -1871,6 +1873,7 @@ export async function send(taskId: string, text: string, mode: Mode, by: UserBy 
     // messages a stop keeps in a turn (#3324), it stays "Queued" and the next message or Resume hands it to the agent
     // first. A card it answers is answered now, as by a message a turn reads. A task still Working for it stops now.
     if (stoppedSince(taskId, ev.at)) {
+      if (waiting) patchEvent(taskId, ev.id, { voiceWait: undefined });
       if (forAgent.trim()) {
         const words = agentWords(task, opts.context ? `${opts.context}\n${forAgent}` : forAgent, by, from, opts.explain, false).text;
         const answers = opts.explain === undefined && (by === 'person' || !!askId);
@@ -1885,6 +1888,7 @@ export async function send(taskId: string, text: string, mode: Mode, by: UserBy 
     }
     // Nothing was said and nothing typed: nothing for the agent.
     if (!forAgent.trim()) {
+      if (waiting) patchEvent(taskId, ev.id, { voiceWait: undefined });
       if (!running.has(taskId) && task.status === 'working' && !task.busy) updateTask(taskId, was);
       return;
     }
@@ -1896,19 +1900,22 @@ export async function send(taskId: string, text: string, mode: Mode, by: UserBy 
   return deliver(task, ev, text, opts.context ? `${opts.context}\n${text}` : text, mode, by, askId, from, opts);
 }
 
-/** After a restart: a voice message in the chat whose transcript the agent never got. */
+/** Resume the original rows in order, including typed replies waiting behind a recording. */
 async function resumeVoice(taskId: string, ev: Extract<ChatEvent, { kind: 'user' }>) {
-  const v = ev.voice;
-  if (!v) return;
-  const gate = voiceGate(taskId, v.id);
+  const { voice: v, voiceWait, text: typed } = ev;
+  const gate = voiceGate(taskId, v?.id);
   await gate.before;
-  const r = await gate.result!;
-  const text = joinVoice(ev.text, r.text);
-  patchEvent(taskId, ev.id, { text, voice: voiceMeta(v, r) });
-  const forAgent = voiceForAgent(ev.text, r, v.id, !!v.asText);
+  let text = typed;
+  let forAgent = typed;
+  if (v) {
+    const r = await gate.result!;
+    text = joinVoice(typed, r.text);
+    patchEvent(taskId, ev.id, { text, voice: voiceMeta(v, r) });
+    forAgent = voiceForAgent(typed, r, v.id, !!v.asText);
+  }
   const task = getTask(taskId);
   if (!task || !forAgent.trim()) return;
-  return deliver(task, ev, text, forAgent, ev.mode, ev.by, undefined, ev.person ?? null, {});
+  return deliver(task, ev, text, forAgent, ev.mode, ev.by, voiceWait?.askId, ev.person ?? null, {});
 }
 
 /** Cancel on a voice message that is still transcribing (#1238): the engine stops, the bubble turns failed and the
@@ -1986,6 +1993,7 @@ async function deliver(task: Task, ev: ChatEvent, text: string, agentText: strin
   const startTurn = (p: Promise<void>) => (release(), p);
   return asPerson(task.owner ?? null, async () => {
     if (prior) await prior;
+    if (ev.kind === 'user' && ev.voiceWait) patchEvent(taskId, ev.id, { voiceWait: undefined });
     // A slash command of the session (web/slash.ts) goes as typed: Claude Code runs it only when the message is the
     // command alone (no note of who wrote it, no "still open" lines after it). It answers no card. While a turn runs it
     // would run in the middle of that turn (a /compact compacts the wrong turn): then it goes as a plain message with a
@@ -2971,7 +2979,13 @@ const shownIds = (taskId: string) => new Set(getEvents(taskId).filter((e) => !e.
 /** The events "the conversation so far" leaves out: the ones the turn's message carries (`evIds`) and the messages that
  *  still wait (Task.unread) while a turn runs that reads none, like a slash command. The agent reads each once, as a
  *  message of its own. */
-const undelivered = (taskId: string, evIds: string[] = []) => new Set([...evIds, ...(getTask(taskId)?.unread ?? []).flatMap((m) => m.evIds)]);
+function undelivered(taskId: string, evIds: string[] = []) {
+  const skip = new Set([...evIds, ...(getTask(taskId)?.unread ?? []).flatMap((m) => m.evIds)]);
+  // A new chat's follow-ups are already visible while the first turn builds its history.
+  // They will arrive through delivery, so the handover must not repeat them.
+  for (const e of getEvents(taskId)) if (e.kind === 'user' && (e.voiceWait || e.queued)) skip.add(e.id);
+  return skip;
+}
 
 /** The conversation so far for a new session. */
 const conversationFor = (taskId: string, run: Run, maxChars = HANDOVER_CHARS, since = 0) => transcript(taskId, maxChars, since, undelivered(taskId, run.first?.evIds));

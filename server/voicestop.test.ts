@@ -150,6 +150,25 @@ test('a message typed behind a voice message, then Stop: it stays Queued for the
   assert.deepEqual(reads(), [], 'nothing reached the agent at the Stop');
 });
 
+test('restart delivers typed follow-ups behind pending speech once, in chat order', async () => {
+  const { recover } = await import('./runner.ts');
+  const { id } = voiceToIdle('old process');
+  void send(id, 'keep the draft', 'wait');
+  void send(id, 'add the appendix', 'wait');
+  const rows = () => store.getEvents(id).filter((e) => e.kind === 'user');
+  await until('both follow-ups are on disk', () => rows().length === 3);
+  voice._resetVoice(async () => 'prepare the report');
+  recover();
+  await until('the agent answers', () => store.getEvents(id).some((e) => e.kind === 'assistant'));
+  assert.ok(rows().every((e) => e.uuid || e.queued));
+  await until('the agent gets both follow-ups', () => reads().join(' ').includes('add the appendix'));
+  assert.deepEqual(reads().join(' ').match(/prepare the report|keep the draft|add the appendix/g),
+    ['prepare the report', 'keep the draft', 'add the appendix']);
+  assert.equal(rows().length, 3);
+  assert.deepEqual(store.scanTaskRecovery(id, false, undefined).pendingVoice, []);
+  stop(id);
+});
+
 test('exit', () => {
   setTimeout(() => process.exit(0), 100);
 });
